@@ -380,9 +380,12 @@ mod tests {
     use crate::runtime::processes::start_captured_process;
     use crate::tools::{build_default_registry, ToolContext};
     use crate::types::{ToolCall, ToolDirective, ToolExecutionResult, ToolResultStatus};
+    use std::error::Error;
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+
+    type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
     struct LocalSession {
         root: tempfile::TempDir,
@@ -391,27 +394,25 @@ mod tests {
     }
 
     impl LocalSession {
-        fn new(group: bool) -> Self {
-            let root = tempfile::tempdir().unwrap();
+        fn new(group: bool) -> TestResult<Self> {
+            let root = tempfile::tempdir()?;
             let (child, output_path) = if group {
                 let captured = start_captured_process(
                     &["sleep".to_string(), "10".to_string()],
                     root.path(),
                     None,
-                )
-                .unwrap();
+                )?;
                 (captured.child, captured.output_path)
             } else {
                 let child = Command::new("sleep")
                     .arg("10")
                     .stdout(Stdio::null())
-                    .spawn()
-                    .unwrap();
+                    .spawn()?;
                 let output = root.path().join("capture.log");
-                std::fs::write(&output, "known output").unwrap();
+                std::fs::write(&output, "known output")?;
                 (child.into(), output)
             };
-            Self::insert(root, child, output_path)
+            Ok(Self::insert(root, child, output_path))
         }
 
         fn insert(
@@ -436,31 +437,35 @@ mod tests {
             background_session_manager()
                 .sessions
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(id.clone(), session.clone());
             Self { root, id, session }
         }
 
-        fn call(&self, name: &str, task: &str, workspace: &Path) -> ToolExecutionResult {
+        fn call(
+            &self,
+            name: &str,
+            task: &str,
+            workspace: &Path,
+        ) -> TestResult<ToolExecutionResult> {
             let mut context = ToolContext::new(workspace);
             context.task_id = task.to_string();
             context.tool_call_id = "management".to_string();
-            build_default_registry()
-                .execute(
-                    &ToolCall::new(
-                        "management",
-                        name,
-                        BTreeMap::from([("session_id".to_string(), json!(self.id))]),
-                    ),
-                    &mut context,
-                )
-                .unwrap()
+            let result = build_default_registry().execute(
+                &ToolCall::new(
+                    "management",
+                    name,
+                    BTreeMap::from([("session_id".to_string(), json!(self.id))]),
+                ),
+                &mut context,
+            )?;
+            Ok(result)
         }
     }
 
     impl Drop for LocalSession {
         fn drop(&mut self) {
-            let mut session = self.session.lock().unwrap();
+            let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(mut child) = session.child.take() {
                 if !kill_process_tree(&mut child) {
                     // The unconfirmed-stop case intentionally has no dedicated process group.
@@ -472,7 +477,7 @@ mod tests {
             background_session_manager()
                 .sessions
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .remove(&self.id);
         }
     }
@@ -509,10 +514,12 @@ mod tests {
             chunks: &mut dyn Iterator<Item = std::io::Result<String>>,
         ) -> std::io::Result<usize> {
             if self.first.swap(false, Ordering::SeqCst) {
-                self.entered.send(()).unwrap();
+                self.entered
+                    .send(())
+                    .map_err(|error| std::io::Error::other(error.to_string()))?;
                 self.release
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .recv_timeout(Duration::from_secs(5))
                     .map_err(|error| std::io::Error::other(error.to_string()))?;
             }
@@ -533,8 +540,8 @@ mod tests {
     }
 
     #[test]
-    fn slow_live_artifact_does_not_block_execution_deadline() {
-        let root = tempfile::tempdir().unwrap();
+    fn slow_live_artifact_does_not_block_execution_deadline() -> TestResult {
+        let root = tempfile::tempdir()?;
         let captured = start_captured_process(
             &[
                 "sh".into(),
@@ -543,8 +550,7 @@ mod tests {
             ],
             root.path(),
             None,
-        )
-        .unwrap();
+        )?;
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let backend = Arc::new(DelayedArtifactBackend {
@@ -566,9 +572,9 @@ mod tests {
         .with_artifact_context(backend, "owner", "call");
         let manager = background_session_manager();
         let id = manager.adopt_running_process_with_options(options);
-        let session = manager.get(&id).unwrap();
+        let session = manager.get(&id).ok_or("adopted session missing")?;
         let ready_deadline = Instant::now() + Duration::from_secs(2);
-        while std::fs::metadata(&capture_path).unwrap().len() < 13001 {
+        while std::fs::metadata(&capture_path)?.len() < 13001 {
             assert!(Instant::now() < ready_deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -588,20 +594,27 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         // Always release our own I/O before asserting, even on the red run.
-        release_tx.send(()).unwrap();
-        query.join().unwrap();
-        session.lock().unwrap().request_stop(false);
+        release_tx.send(())?;
+        query
+            .join()
+            .map_err(|_| std::io::Error::other("query thread panicked"))?;
+        session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .request_stop(false);
         assert!(entered, "live query never entered artifact persistence");
         assert!(timed_out, "live artifact I/O blocked the process deadline");
+        Ok(())
     }
 
     #[test]
-    fn foreign_queries_and_stops_do_not_poll_expired_deadline_read_output_or_notify() {
-        let local = LocalSession::new(true);
-        let foreign_workspace = tempfile::tempdir().unwrap();
+    fn foreign_queries_and_stops_do_not_poll_expired_deadline_read_output_or_notify() -> TestResult
+    {
+        let local = LocalSession::new(true)?;
+        let foreign_workspace = tempfile::tempdir()?;
         let notifications = Arc::new(AtomicUsize::new(0));
         {
-            let mut session = local.session.lock().unwrap();
+            let mut session = local.session.lock().unwrap_or_else(|e| e.into_inner());
             session.started_at = Instant::now() - Duration::from_secs(2);
             session.timeout_seconds = Some(1);
             let observed = notifications.clone();
@@ -619,7 +632,7 @@ mod tests {
             ("owner", foreign_workspace.path()),
         ] {
             for name in ["check_background_command", "stop_background_command"] {
-                let result = local.call(name, task, workspace);
+                let result = local.call(name, task, workspace)?;
                 assert_eq!(result.status, ToolResultStatus::Error);
                 assert_eq!(
                     result.error_code.as_deref(),
@@ -627,13 +640,12 @@ mod tests {
                 );
             }
         }
-        let mut session = local.session.lock().unwrap();
+        let mut session = local.session.lock().unwrap_or_else(|e| e.into_inner());
         assert!(session
             .child
             .as_mut()
-            .unwrap()
-            .try_wait()
-            .unwrap()
+            .ok_or("child missing")?
+            .try_wait()?
             .is_none());
         assert!(session.status == BackgroundStatus::Running);
         assert!(session.stop_reason.is_none());
@@ -641,75 +653,77 @@ mod tests {
         assert!(session.output_error.is_none());
         assert_eq!(session.listeners.len(), 1);
         assert_eq!(notifications.load(Ordering::SeqCst), 0);
+        Ok(())
     }
 
     #[test]
-    fn real_unconfirmed_tree_stop_returns_success_without_an_exit_code() {
-        let local = LocalSession::new(false);
-        let result = local.call("stop_background_command", "owner", local.root.path());
+    fn real_unconfirmed_tree_stop_returns_success_without_an_exit_code() -> TestResult {
+        let local = LocalSession::new(false)?;
+        let result = local.call("stop_background_command", "owner", local.root.path())?;
         assert_eq!(result.status, ToolResultStatus::Success);
         assert_eq!(result.directive, ToolDirective::Continue);
         assert_eq!(result.metadata["status"], "stopping");
         assert!(!result.metadata.contains_key("exit_code"));
-        assert!(
-            serde_json::from_str::<Value>(&result.content).unwrap()["message"]
-                .as_str()
-                .unwrap()
-                .contains("unconfirmed")
-        );
-        assert!(serde_json::from_str::<Value>(&result.content)
-            .unwrap()
-            .get("exit_code")
-            .is_none());
+        let parsed = serde_json::from_str::<Value>(&result.content)?;
+        assert!(parsed["message"]
+            .as_str()
+            .ok_or("message missing")?
+            .contains("unconfirmed"));
+        assert!(parsed.get("exit_code").is_none());
         assert!(local
             .session
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .child
             .as_mut()
-            .unwrap()
-            .try_wait()
-            .unwrap()
+            .ok_or("child missing")?
+            .try_wait()?
             .is_none());
+        Ok(())
     }
 
     #[test]
-    fn unavailable_process_observation_remains_unknown_without_inventing_exit() {
-        let local = LocalSession::new(true);
-        let child = local.session.lock().unwrap().child.take();
-        let result = local.call("check_background_command", "owner", local.root.path());
-        local.session.lock().unwrap().child = child;
+    fn unavailable_process_observation_remains_unknown_without_inventing_exit() -> TestResult {
+        let local = LocalSession::new(true)?;
+        let child = local
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .child
+            .take();
+        let result = local.call("check_background_command", "owner", local.root.path())?;
+        local
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .child = child;
         assert_eq!(result.status, ToolResultStatus::Success);
         assert_eq!(result.metadata["status"], "unknown");
         assert!(!result.metadata.contains_key("exit_code"));
-        assert!(
-            serde_json::from_str::<Value>(&result.content).unwrap()["message"]
-                .as_str()
-                .unwrap()
-                .contains("unconfirmed")
-        );
-        assert!(serde_json::from_str::<Value>(&result.content)
-            .unwrap()
-            .get("exit_code")
-            .is_none());
+        let parsed = serde_json::from_str::<Value>(&result.content)?;
+        assert!(parsed["message"]
+            .as_str()
+            .ok_or("message missing")?
+            .contains("unconfirmed"));
+        assert!(parsed.get("exit_code").is_none());
+        Ok(())
     }
 
     #[test]
-    fn terminal_capture_read_failure_retries_without_duplicate_notification() {
+    fn terminal_capture_read_failure_retries_without_duplicate_notification() -> TestResult {
         for output_size in [17, 13001] {
-            let root = tempfile::tempdir().unwrap();
-            std::fs::write(root.path().join("source.txt"), "x".repeat(output_size)).unwrap();
+            let root = tempfile::tempdir()?;
+            std::fs::write(root.path().join("source.txt"), "x".repeat(output_size))?;
             let mut captured = start_captured_process(
                 &["cat".to_string(), "source.txt".to_string()],
                 root.path(),
                 None,
-            )
-            .unwrap();
-            captured.child.wait().unwrap();
+            )?;
+            captured.child.wait()?;
             let local = LocalSession::insert(root, captured.child, captured.output_path);
             let notifications = Arc::new(AtomicUsize::new(0));
             let path = {
-                let mut session = local.session.lock().unwrap();
+                let mut session = local.session.lock().unwrap_or_else(|e| e.into_inner());
                 let observed = notifications.clone();
                 session.add_listener(
                     1,
@@ -720,33 +734,37 @@ mod tests {
                 session.output_path.clone()
             };
             let saved = local.root.path().join("saved-capture");
-            std::fs::rename(&path, &saved).unwrap();
-            let failed = local.call("check_background_command", "owner", local.root.path());
+            std::fs::rename(&path, &saved)?;
+            let failed = local.call("check_background_command", "owner", local.root.path())?;
             assert_eq!(failed.status, ToolResultStatus::Error);
             assert_eq!(failed.metadata["status"], "completed");
             assert_eq!(notifications.load(Ordering::SeqCst), 1);
-            assert_eq!(
-                std::fs::read_to_string(&saved).unwrap(),
-                "x".repeat(output_size)
-            );
-            std::fs::rename(&saved, &path).unwrap();
-            let recovered = local.call("check_background_command", "owner", local.root.path());
+            assert_eq!(std::fs::read_to_string(&saved)?, "x".repeat(output_size));
+            std::fs::rename(&saved, &path)?;
+            let recovered = local.call("check_background_command", "owner", local.root.path())?;
             assert_eq!(recovered.status, ToolResultStatus::Success);
             assert_eq!(recovered.metadata["exit_code"], 0);
-            assert!(local.session.lock().unwrap().output_error.is_none());
+            assert!(local
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .output_error
+                .is_none());
             assert_eq!(notifications.load(Ordering::SeqCst), 1);
             if output_size > 12000 {
                 let backend = local
                     .session
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .artifact_backend
                     .clone()
-                    .unwrap();
+                    .ok_or("artifact backend missing")?;
+                let artifact_ref = recovered
+                    .artifact
+                    .as_ref()
+                    .ok_or("recovered artifact missing")?;
                 assert_eq!(
-                    backend
-                        .read_text(&recovered.artifact.as_ref().unwrap().path)
-                        .unwrap(),
+                    backend.read_text(&artifact_ref.path)?,
                     "x".repeat(output_size)
                 );
             } else {
@@ -754,43 +772,52 @@ mod tests {
             }
             // Once the original capture is released, a repeated receipt must
             // not delete a different file subsequently created at that path.
-            std::fs::write(&path, "REPLACEMENT_CAPTURE").unwrap();
-            let repeated = local.call("check_background_command", "owner", local.root.path());
+            std::fs::write(&path, "REPLACEMENT_CAPTURE")?;
+            let repeated = local.call("check_background_command", "owner", local.root.path())?;
             assert_eq!(repeated.content, recovered.content);
             assert_eq!(repeated.artifact, recovered.artifact);
-            assert_eq!(
-                std::fs::read_to_string(&path).unwrap(),
-                "REPLACEMENT_CAPTURE"
-            );
-            std::fs::remove_file(&path).unwrap();
+            assert_eq!(std::fs::read_to_string(&path)?, "REPLACEMENT_CAPTURE");
+            std::fs::remove_file(&path)?;
         }
+        Ok(())
     }
 
     #[test]
-    fn live_capture_read_failure_is_retryable() {
-        let local = LocalSession::new(true);
-        let path = local.session.lock().unwrap().output_path.clone();
-        std::fs::write(&path, "LIVE_RECOVERED").unwrap();
+    fn live_capture_read_failure_is_retryable() -> TestResult {
+        let local = LocalSession::new(true)?;
+        let path = local
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .output_path
+            .clone();
+        std::fs::write(&path, "LIVE_RECOVERED")?;
         let saved = local.root.path().join("saved-capture");
-        std::fs::rename(&path, &saved).unwrap();
-        let failed = local.call("check_background_command", "owner", local.root.path());
-        std::fs::rename(&saved, &path).unwrap();
+        std::fs::rename(&path, &saved)?;
+        let failed = local.call("check_background_command", "owner", local.root.path())?;
+        std::fs::rename(&saved, &path)?;
         assert_eq!(failed.status, ToolResultStatus::Error);
         assert_eq!(failed.metadata["status"], "running");
-        let recovered = local.call("check_background_command", "owner", local.root.path());
+        let recovered = local.call("check_background_command", "owner", local.root.path())?;
         assert_eq!(recovered.status, ToolResultStatus::Success);
         assert_eq!(recovered.metadata["status"], "running");
         assert!(recovered.content.contains("LIVE_RECOVERED"));
+        Ok(())
     }
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn lost_supervisor_does_not_claim_its_signal_as_command_exit() {
-        let root = tempfile::tempdir().unwrap();
-        let captured = start_captured_process(&[
-            "sh".to_string(), "-c".to_string(),
-            "echo $$ > root-pid; printf KEEP_CAPTURE; while test ! -e finish; do sleep 0.01; done".to_string(),
-        ], root.path(), None).unwrap();
+    fn lost_supervisor_does_not_claim_its_signal_as_command_exit() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let captured = start_captured_process(
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo $$ > root-pid; printf KEEP_CAPTURE; while test ! -e finish; do sleep 0.01; done".to_string(),
+            ],
+            root.path(),
+            None,
+        )?;
         let local = LocalSession::insert(root, captured.child, captured.output_path);
         struct Release(PathBuf);
         impl Drop for Release {
@@ -801,40 +828,50 @@ mod tests {
         let release = Release(local.root.path().join("finish"));
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            if std::fs::read_to_string(&local.session.lock().unwrap().output_path)
-                .unwrap()
-                .contains("KEEP_CAPTURE")
-            {
+            let output_path = local
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .output_path
+                .clone();
+            if std::fs::read_to_string(&output_path)?.contains("KEEP_CAPTURE") {
                 break;
             }
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
-        let root_pid = std::fs::read_to_string(local.root.path().join("root-pid"))
-            .unwrap()
+        let root_pid = std::fs::read_to_string(local.root.path().join("root-pid"))?
             .trim()
             .to_string();
         {
-            let mut session = local.session.lock().unwrap();
-            let child = session.child.as_mut().unwrap();
+            let mut session = local.session.lock().unwrap_or_else(|e| e.into_inner());
+            let child = session.child.as_mut().ok_or("child missing")?;
             assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGKILL) }, 0);
-            child.wait().unwrap();
+            child.wait()?;
         }
-        let result = local.call("check_background_command", "owner", local.root.path());
+        let result = local.call("check_background_command", "owner", local.root.path())?;
         assert_eq!(result.status, ToolResultStatus::Success);
         assert_eq!(result.metadata["status"], "unknown");
         assert!(!result.metadata.contains_key("exit_code"));
         assert!(result.content.contains("unconfirmed"));
-        assert!(local.session.lock().unwrap().output_path.exists());
-        assert!(!local.session.lock().unwrap().is_terminal());
+        assert!(local
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .output_path
+            .exists());
+        assert!(!local
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_terminal());
         drop(release);
         loop {
             let running =
                 std::fs::read_to_string(format!("/proc/{root_pid}/stat")).is_ok_and(|stat| {
-                    !matches!(
-                        stat.rsplit_once(')').unwrap().1.split_whitespace().next(),
-                        Some("Z" | "X")
-                    )
+                    stat.rsplit_once(')')
+                        .and_then(|(_, rest)| rest.split_whitespace().next())
+                        .is_some_and(|state| !matches!(state, "Z" | "X"))
                 });
             if !running {
                 break;
@@ -842,5 +879,6 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
+        Ok(())
     }
 }
